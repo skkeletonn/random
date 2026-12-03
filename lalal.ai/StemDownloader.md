@@ -11,7 +11,7 @@ How to use this script:
 // ==UserScript==
 // @name         LALAL.ai Stem Downloader
 // @namespace    stemdownloader
-// @version      1.6.0
+// @version      1.7.0
 // @description  A compact, plain-language panel for saving captured LALAL.ai stems.
 // @match        *://www.lalal.ai/*
 // @match        *://lalal.ai/*
@@ -21,7 +21,8 @@ How to use this script:
 
 (function () {
     'use strict';
-    var JOIN_TRIM_MS = 10;
+    var JOIN_SEARCH_MS = 40; // how far into the next part to look for the cleanest splice point
+    var JOIN_FADE_MS = 8;    // length of the crossfade at each join
 
     var trackGroups = Object.create(null);
     var trackOrder = [];
@@ -197,7 +198,7 @@ How to use this script:
             help.appendChild(make('p', '', 'Stems are numbered as they arrive. Listen to tell which one is vocals, music, or another part.'));
             help.appendChild(make('p', '', 'Only collected audio is saved. The part count does not confirm that the whole track is here.'));
             help.appendChild(make('p', '', 'Files save as WAV. They are bigger than the MP3 preview but save fast, with no extra quality loss.'));
-            help.appendChild(make('p', '', 'Each join between parts trims ' + JOIN_TRIM_MS + ' ms. If a join sounds cut off, change JOIN_TRIM_MS at the top of the script.'));
+            help.appendChild(make('p', '', 'Parts are joined at the cleanest matching point and blended over about ' + JOIN_FADE_MS + ' ms, so you shouldn’t hear clicks at the joins.'));
             details.appendChild(help); details.addEventListener('toggle', function() { detailsOpen = details.open; }); panel.appendChild(details);
             var status = make('div', 'sd-status', statusMessage); status.dataset.kind = statusKind;
             status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); panel.appendChild(status);
@@ -263,31 +264,93 @@ How to use this script:
         var sampleRate = decoded[0].sampleRate;
         if (decoded.some(function(b) { return b.sampleRate !== sampleRate; })) throw new Error('These audio parts could not be joined.');
         var channels = decoded.some(function(b) { return b.numberOfChannels > 1; }) ? 2 : 1;
-        var trimFrames = Math.round(sampleRate * JOIN_TRIM_MS / 1000);
-        var totalFrames = 0, removedFrames = 0;
-        var pieces = decoded.map(function(b, i) {
-            var start = i === 0 ? 0 : Math.min(trimFrames, b.length);
-            var length = b.length - start;
-            totalFrames += length; removedFrames += start;
-            return {buffer: b, start: start, length: length};
+        var count = decoded.length;
+        var data = decoded.map(function(b) {
+            return Array.from({length: b.numberOfChannels}, function(_, c) { return b.getChannelData(c); });
         });
-        console.log('[Stem Downloader] ' + decoded.length + ' parts, ' + (decoded.length - 1) + ' joins, ' +
-            (removedFrames / sampleRate * 1000).toFixed(2) + ' ms removed in total, ' +
-            (totalFrames / sampleRate).toFixed(3) + ' s final length');
-        decoded = null;
+        function mono(i, idx) {
+            var d = data[i], s = 0;
+            for (var c = 0; c < d.length; c++) s += d[c][idx];
+            return s / d.length;
+        }
+
+        var wantFade = Math.max(8, Math.round(sampleRate * JOIN_FADE_MS / 1000));
+        var wantLag = Math.max(0, Math.round(sampleRate * JOIN_SEARCH_MS / 1000));
+
+        // For each join, find where in the next part to start so the wave lines up with the end of the previous part.
+        var joins = [null];
+        var logLags = [];
+        for (var i = 1; i < count; i++) {
+            var prevLen = decoded[i - 1].length, curLen = decoded[i].length;
+            var F = Math.min(wantFade, Math.floor(prevLen / 4), Math.floor(curLen / 4));
+            var D = Math.max(0, Math.min(wantLag, curLen - 2 * F - 1));
+            var tail = new Float32Array(F), head = new Float32Array(D + F);
+            var tailEnergy = 0;
+            for (var k = 0; k < F; k++) { tail[k] = mono(i - 1, prevLen - F + k); tailEnergy += tail[k] * tail[k]; }
+            for (var k2 = 0; k2 < D + F; k2++) head[k2] = mono(i, k2);
+            var bestD = 0, bestCost = Infinity;
+            for (var d = 0; d <= D; d++) {
+                var ssd = 0;
+                for (var j = 0; j < F; j++) { var diff = tail[j] - head[d + j]; ssd += diff * diff; }
+                var cost = ssd + d * 1e-7; // tiny preference for removing less audio
+                if (cost < bestCost) { bestCost = cost; bestD = d; }
+            }
+            var dot = 0, headEnergy = 0;
+            for (var m = 0; m < F; m++) { dot += tail[m] * head[bestD + m]; headEnergy += head[bestD + m] * head[bestD + m]; }
+            var corr = Math.max(0, Math.min(1, dot / Math.sqrt(tailEnergy * headEnergy + 1e-12)));
+            joins.push({F: F, d: bestD, corr: corr});
+            logLags.push((bestD / sampleRate * 1000).toFixed(1) + 'ms/c' + corr.toFixed(2));
+            if (i % 8 === 0) await yieldToUI();
+        }
+
+        // Work out each part's body (the bit left after the crossfades) and the final length.
+        var totalFrames = 0, bodies = [];
+        for (var p = 0; p < count; p++) {
+            var s0 = p === 0 ? 0 : joins[p].d + joins[p].F;
+            var e0 = decoded[p].length - (p < count - 1 ? joins[p + 1].F : 0);
+            var len = Math.max(0, e0 - s0);
+            bodies.push({start: s0, length: len});
+            totalFrames += len + (p < count - 1 ? joins[p + 1].F : 0);
+        }
+        console.log('[Stem Downloader] ' + count + ' parts, ' + (count - 1) + ' joins, ' +
+            (totalFrames / sampleRate).toFixed(3) + ' s final length. Splice lag/match per join: ' + logLags.join(', '));
 
         var pcm = Array.from({length: channels}, function() { return new Float32Array(totalFrames); });
         var writeAt = 0;
-        for (var p = 0; p < pieces.length; p++) {
-            var piece = pieces[p];
+        for (var q = 0; q < count; q++) {
+            var body = bodies[q];
             for (var ch = 0; ch < channels; ch++) {
-                var source = piece.buffer.getChannelData(Math.min(ch, piece.buffer.numberOfChannels - 1));
-                pcm[ch].set(source.subarray(piece.start, piece.start + piece.length), writeAt);
+                var src = data[q][Math.min(ch, data[q].length - 1)];
+                pcm[ch].set(src.subarray(body.start, body.start + body.length), writeAt);
             }
-            writeAt += piece.length;
-            piece.buffer = null; // free memory as we go
-            if (p % 4 === 3) await yieldToUI();
+            writeAt += body.length;
+            if (q < count - 1) {
+                var jn = joins[q + 1], Fn = jn.F, prevLen2 = decoded[q].length;
+                for (var ch2 = 0; ch2 < channels; ch2++) {
+                    var a = data[q][Math.min(ch2, data[q].length - 1)];
+                    var b = data[q + 1][Math.min(ch2, data[q + 1].length - 1)];
+                    for (var t = 0; t < Fn; t++) {
+                        var w = (t + 0.5) / Fn;
+                        var ga = jn.corr * (1 - w) + (1 - jn.corr) * Math.cos(w * Math.PI / 2);
+                        var gb = jn.corr * w + (1 - jn.corr) * Math.sin(w * Math.PI / 2);
+                        pcm[ch2][writeAt + t] = a[prevLen2 - Fn + t] * ga + b[jn.d + t] * gb;
+                    }
+                }
+                writeAt += Fn;
+            }
+            if (q % 4 === 3) await yieldToUI();
         }
+
+        // Tiny fade at the very start and end so the file never starts or stops with a click.
+        var edge = Math.min(Math.round(sampleRate * 0.002), Math.floor(totalFrames / 2));
+        for (var c2 = 0; c2 < channels; c2++) {
+            for (var e = 0; e < edge; e++) {
+                var g = e / edge;
+                pcm[c2][e] *= g;
+                pcm[c2][totalFrames - 1 - e] *= g;
+            }
+        }
+        decoded = null; data = null;
         return {pcm: pcm, sampleRate: sampleRate, channels: channels};
     }
     async function encodeWAV(joined) {
@@ -389,6 +452,7 @@ How to use this script:
     else refreshPanel();
     setInterval(function() { if (document.body && (!panel || !panel.isConnected)) refreshPanel(); }, 1000);
 })();
+
 ```
 </details>
 
